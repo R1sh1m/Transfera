@@ -138,9 +138,7 @@ skills-lock.json
 Transfera_Architecture_Spec_v2.pdf
 
 # --- Local agent notes (not committed) ---
-.agents/AGENTS.md
-.agents/verification-log.md
-.agents/.cache/
+.agents/
 
 # Scratch test data (not the test suite — that's in backend/tests/ and IS tracked)
 test_dest/
