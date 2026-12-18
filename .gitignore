@@ -146,6 +146,7 @@ Transfera_Architecture_Spec_v2.pdf
 test_dest/
 test_source/
 opencode.json
+opencode.json.bak-*
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

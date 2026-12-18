@@ -11,19 +11,16 @@ import asyncio
 import errno
 import tempfile
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from backend.config import PARTIAL_SUFFIX
 from backend.database.manager import (
     create_all_tables,
-    dispose_engine,
-    get_engine,
     session_scope,
 )
 from backend.database.models import (
-    Base,
     BatchStatus,
     HopStatus,
     MediaItem,
@@ -36,6 +33,9 @@ from backend.engines.cache_manager import (
     _partial_path,
     cache_batch,
 )
+from backend.engines.importer import import_batch
+from backend.engines.organizer import locate_archive_file
+from backend.engines.recovery import recover_interrupted_batches
 from backend.engines.scanner import scan
 
 
@@ -171,9 +171,10 @@ async def test_hop1_ebusy_other_items_continue() -> None:
 
         batch1_items = await get_batch_items(batch_ids[0])
         assert len(batch1_items) == 3
-        locked_item_id = batch1_items[0].id
-        good1_item_id = batch1_items[1].id
-        good2_item_id = batch1_items[2].id
+        by_name = {item.file_name: item.id for item in batch1_items}
+        locked_item_id = by_name["locked.jpg"]
+        good1_item_id = by_name["good1.jpg"]
+        good2_item_id = by_name["good2.jpg"]
 
         # Track attempts per file
         attempt_counts: dict[str, int] = {}
@@ -190,8 +191,9 @@ async def test_hop1_ebusy_other_items_continue() -> None:
 
             # For other files, do the actual copy
             if hasattr(src, "stat"):  # It's a Path (local file)
-                import aiofiles
                 import hashlib
+
+                import aiofiles
                 async with aiofiles.open(src, "rb") as src_fh, aiofiles.open(dst, "wb") as dst_fh:
                     while True:
                         chunk = await src_fh.read(4 * 1024 * 1024)
@@ -314,9 +316,207 @@ async def test_hop1_eperm_fail_fast() -> None:
         assert len(partials) == 0
 
 
+# ======================================================================
+# Test: ENOSPC (disk full) leaves no corrupt final files & cleans partials
+# ======================================================================
+@pytest.mark.asyncio
+async def test_hop1_enospc_no_corrupt_finals() -> None:
+    """
+    Mock ENOSPC during _copy_and_hash:
+    1. Zero corrupt final files in cache_dir or dest_dir
+    2. .partial files cleaned up
+    3. Item hop1_status == FAILED with disk-full error
+    """
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        src_dir = Path(tmp) / "source"
+        cache_dir = Path(tmp) / "cache"
+        dest_dir = Path(tmp) / "dest"
+        src_dir.mkdir()
+        dest_dir.mkdir()
+
+        _touch(src_dir / "photo_enospc.jpg", content=b"jpeg-bytes-" * 64)
+
+        async with session_scope() as session:
+            ts = TransferSession(
+                session_name="enospc-test",
+                source_root=str(src_dir),
+                dest_root=str(dest_dir),
+            )
+            session.add(ts)
+            await session.flush()
+            session_id = ts.id
+
+        item_ids = await scan(src_dir, session_id=session_id)
+        batch_ids = await create_batches(session_id, item_ids)
+        item_id = (await get_batch_items(batch_ids[0]))[0].id
+
+        async def _copy_raises_enospc(src: Path, partial: Path, *args, **kwargs):
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_bytes(b"corrupt-partial")
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with patch("backend.engines.cache_manager._copy_and_hash", side_effect=_copy_raises_enospc):
+            cached = await cache_batch(batch_ids[0], cache_dir=cache_dir)
+
+        assert cached == 0
+        async with session_scope() as session:
+            db_item = await session.get(MediaItem, item_id)
+            assert db_item is not None
+            assert db_item.hop1_status == HopStatus.FAILED.value
+            assert db_item.error_message is not None
+            assert "No space left" in db_item.error_message
+
+        # Zero final or partial files in cache_dir or dest_dir
+        assert [p for p in cache_dir.rglob("*") if p.is_file()] == []
+        assert [p for p in dest_dir.rglob("*") if p.is_file()] == []
+
+
+# ======================================================================
+# Test: Mid-transfer .partial crash recovery without duplicates
+# ======================================================================
+@pytest.mark.asyncio
+async def test_crash_recovery_loading_no_duplicates() -> None:
+    """
+    Simulate process crash mid-Hop-1 with a .partial file and LOADING batch:
+    1. recover_interrupted_batches cleans .partial and resets batch to PENDING
+    2. Re-running cache_batch produces zero duplicate DB rows and completes
+    """
+    from sqlalchemy import select
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        src_dir = Path(tmp) / "source"
+        cache_dir = Path(tmp) / "cache"
+        dest_dir = Path(tmp) / "dest"
+        src_dir.mkdir()
+        cache_dir.mkdir()
+        dest_dir.mkdir()
+
+        src_file = _touch(src_dir / "crash_resume.jpg", content=b"valid-image-data" * 32)
+
+        async with session_scope() as session:
+            ts = TransferSession(
+                session_name="crash-recovery-test",
+                source_root=str(src_dir),
+                dest_root=str(dest_dir),
+            )
+            session.add(ts)
+            await session.flush()
+            session_id = ts.id
+
+        item_ids = await scan(src_dir, session_id=session_id)
+        batch_ids = await create_batches(session_id, item_ids)
+        batch_id = batch_ids[0]
+
+        # Leave orphaned .partial file and mark batch LOADING
+        partial = _partial_path(_cache_path_for(cache_dir, src_file))
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"half-written")
+
+        async with session_scope() as session:
+            batch = await session.get(TransferBatch, batch_id)
+            assert batch is not None
+            batch.status = BatchStatus.LOADING.value
+
+        stats = await recover_interrupted_batches(cache_dir=cache_dir)
+        assert stats["loading_recovered"] >= 1
+        assert not partial.exists()
+
+        cached = await cache_batch(batch_id, cache_dir=cache_dir)
+        assert cached == 1
+
+        async with session_scope() as session:
+            rows = (await session.execute(select(MediaItem).where(MediaItem.session_id == session_id))).scalars().all()
+            assert len(rows) == 1
+            assert rows[0].hop1_status == HopStatus.COMPLETED.value
+
+
+# ======================================================================
+# Test: 1-byte destination bit-rot detection & recovery
+# ======================================================================
+@pytest.mark.asyncio
+async def test_bitrot_detection_and_recovery() -> None:
+    """
+    Run full Hop 1 -> Hop 2 import, flip 1 byte in destination, run recovery:
+    1. recover_interrupted_batches detects hash mismatch and removes corrupt file
+    2. Re-running import_batch restores the uncorrupted destination file
+    """
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        src_dir = Path(tmp) / "source"
+        cache_dir = Path(tmp) / "cache"
+        dest_dir = Path(tmp) / "dest"
+        src_dir.mkdir()
+        cache_dir.mkdir()
+        dest_dir.mkdir()
+
+        original_bytes = b"authentic-media-payload-" * 64
+        _touch(src_dir / "bitrot.jpg", content=original_bytes)
+
+        async with session_scope() as session:
+            ts = TransferSession(
+                session_name="bitrot-test",
+                source_root=str(src_dir),
+                dest_root=str(dest_dir),
+            )
+            session.add(ts)
+            await session.flush()
+            session_id = ts.id
+
+        item_ids = await scan(src_dir, session_id=session_id)
+        batch_ids = await create_batches(session_id, item_ids)
+        batch_id = batch_ids[0]
+
+        with patch("backend.engines.thumbnailer._extract_embedded_thumbnail", return_value=None):
+            await cache_batch(batch_id, cache_dir=cache_dir)
+            await import_batch(batch_id, dest_root=dest_dir, cache_dir=cache_dir)
+
+        async with session_scope() as session:
+            item = await session.get(MediaItem, item_ids[0])
+            assert item is not None
+            dest_matches = [p for p in dest_dir.rglob("bitrot.jpg") if p.is_file()]
+            assert len(dest_matches) == 1
+            dest_path = dest_matches[0]
+            assert dest_path.read_bytes() == original_bytes
+
+            # Flip 1 byte in destination and mark batch ARCHIVED for recovery scan
+            corrupted = bytearray(dest_path.read_bytes())
+            corrupted[0] ^= 0xFF
+            dest_path.write_bytes(bytes(corrupted))
+
+            assert locate_archive_file(dest_dir, item, layout="year/month", verify_hash=True) is None
+
+            batch = await session.get(TransferBatch, batch_id)
+            assert batch is not None
+            batch.status = BatchStatus.ARCHIVED.value
+
+        stats = await recover_interrupted_batches(cache_dir=cache_dir)
+        assert stats["archived_recovered"] >= 1
+
+        async with session_scope() as session:
+            item = await session.get(MediaItem, item_ids[0])
+            assert item is not None
+            assert item.hop2_status == HopStatus.PENDING.value
+            assert item.final_status == HopStatus.PENDING.value
+            item.hop1_status = HopStatus.PENDING.value
+
+        # Re-cache and re-import restores uncorrupted verified bytes
+        with patch("backend.engines.thumbnailer._extract_embedded_thumbnail", return_value=None):
+            await cache_batch(batch_id, cache_dir=cache_dir)
+            await import_batch(batch_id, dest_root=dest_dir, cache_dir=cache_dir)
+
+        async with session_scope() as session:
+            item = await session.get(MediaItem, item_ids[0])
+            assert item is not None
+            verified = locate_archive_file(dest_dir, item, layout="year/month", verify_hash=True)
+            assert verified is not None
+            assert verified.read_bytes() == original_bytes
+
+
 if __name__ == "__main__":
     # Allow running directly for quick debugging
     asyncio.run(test_hop1_ebusy_retry_then_fail())
     asyncio.run(test_hop1_ebusy_other_items_continue())
     asyncio.run(test_hop1_eperm_fail_fast())
+    asyncio.run(test_hop1_enospc_no_corrupt_finals())
+    asyncio.run(test_crash_recovery_loading_no_duplicates())
+    asyncio.run(test_bitrot_detection_and_recovery())
     print("All chaos tests passed!")
