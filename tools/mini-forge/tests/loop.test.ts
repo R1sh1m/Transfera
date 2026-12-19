@@ -85,7 +85,7 @@ describe("dev loop integration", () => {
     assert.equal(state.tickets[0].status, "done");
     assert.equal(fs.existsSync(path.join(repo, "hello.txt")), true);
     assert.ok(modelsUsed.length >= 3);
-    assert.ok(modelsUsed.every((m) => m === "warp/deepseek-v4.1-flash-free#max"));
+    assert.ok(modelsUsed.every((m) => m === "warp/muse-ember-1.1-free#max"));
 
     const branches = git(repo, ["branch"]);
     assert.doesNotMatch(branches, /forge\/t1-hello/);

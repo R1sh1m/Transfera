@@ -963,6 +963,7 @@ class _ExifToolBinarySession:
     """
 
     _SENTINEL = b"{ready}\n"
+    _SENTINEL_BYTES = b"{ready}"
 
     def __init__(self) -> None:
         self._lock = _threading.Lock()
@@ -1031,13 +1032,35 @@ class _ExifToolBinarySession:
                     if not line:
                         self._proc = None
                         return None
-                    if line == self._SENTINEL:
+                    stripped = line.rstrip(b"\r\n")
+                    if stripped == self._SENTINEL_BYTES:
+                        break
+                    if stripped.endswith(self._SENTINEL_BYTES):
+                        buf.write(stripped[: -len(self._SENTINEL_BYTES)])
                         break
                     buf.write(line)
                 data = buf.getvalue()
                 if len(data) > 100:
                     return data
             return None
+
+    def close(self) -> None:
+        """Gracefully shut down the persistent ExifTool binary process."""
+        with self._lock:
+            if self._proc is not None:
+                if self._proc.poll() is None:
+                    try:
+                        if self._proc.stdin:
+                            self._proc.stdin.write(b"-stay_open\nFalse\n")
+                            self._proc.stdin.flush()
+                            self._proc.stdin.close()
+                        self._proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            self._proc.kill()
+                        except Exception:
+                            pass
+                self._proc = None
 
 
 _binary_session = _ExifToolBinarySession()

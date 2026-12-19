@@ -1,5 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 function runGit(cwd: string, args: string[]): string {
@@ -217,6 +218,11 @@ export function runVerifyGate(
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
   let resolvedCommand = normalizeVerifyCommand(command);
   const env = { ...process.env };
+
+  const nodeDir = path.dirname(process.execPath);
+  const cargoBin = path.join(os.homedir(), ".cargo", "bin");
+  const extraDirs = [nodeDir, ...(fs.existsSync(cargoBin) ? [cargoBin] : [])];
+  env.PATH = `${extraDirs.join(path.delimiter)}${path.delimiter}${env.PATH ?? ""}`;
 
   if (repoRoot) {
     const rootVenvScripts = path.join(repoRoot, ".venv", "Scripts");

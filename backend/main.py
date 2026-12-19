@@ -350,9 +350,10 @@ async def lifespan(app: FastAPI):
 
     async def _close_exiftool_session() -> None:
         try:
-            from backend.engines.metadata_extractor import _exiftool_session
+            from backend.engines.metadata_extractor import _binary_session, _exiftool_session
 
             await asyncio.to_thread(_exiftool_session.close)
+            await asyncio.to_thread(_binary_session.close)
         except Exception:
             pass
 

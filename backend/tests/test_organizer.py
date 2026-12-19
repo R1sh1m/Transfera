@@ -47,6 +47,11 @@ from backend.engines.organizer import (  # noqa: E402
     unique_folder,
 )
 
+
+@pytest.fixture(autouse=True)
+async def _ensure_tables_exist() -> None:
+    await create_all_tables()
+
 # ======================================================================
 # Test accounting
 # ======================================================================
@@ -97,7 +102,7 @@ async def _reset_db() -> None:
 def test_organizer_basic() -> None:
     print("\n=== Organizer: Basic Path Resolution ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "archive"
 
         # Item with a known created_at
@@ -131,7 +136,7 @@ def test_organizer_basic() -> None:
 def test_organizer_year_month() -> None:
     print("\n=== Organizer: Year/Month Layout ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "archive"
         from datetime import datetime
 
@@ -192,7 +197,7 @@ def test_organizer_derive_timestamp_priority() -> None:
 def test_organizer_conflict() -> None:
     print("\n=== Organizer: Conflict Resolution ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "archive" / "2024" / "01" / "01"
         dest.mkdir(parents=True)
 
@@ -229,7 +234,7 @@ def test_organizer_conflict() -> None:
 def test_safe_path() -> None:
     print("\n=== Organizer: _safe_path ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp) / "new_file.txt"
         result = _safe_path(base)
         _check("Non-existing file returned as-is", result == base)
@@ -245,7 +250,7 @@ def test_safe_path() -> None:
 def test_unique_folder() -> None:
     print("\n=== Organizer: unique_folder ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp) / "mydir"
         result = unique_folder(base)
         _check("New folder created", result.is_dir() and result == base)
@@ -260,7 +265,7 @@ def test_unique_folder() -> None:
 def test_live_photo_folder() -> None:
     print("\n=== Organizer: Live Photo Folder Grouping ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "archive"
         from datetime import datetime
 
@@ -292,7 +297,7 @@ def test_live_photo_folder() -> None:
 async def test_no_duplicates() -> None:
     print("\n=== Duplicate Detector: No Duplicates ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "source"
         src_dir.mkdir()
         _touch(src_dir / "unique_a.jpg", content=b"aaa")
@@ -326,7 +331,7 @@ async def test_no_duplicates() -> None:
 async def test_exact_duplicates() -> None:
     print("\n=== Duplicate Detector: Exact Duplicates ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "source"
         src_dir.mkdir()
         content = b"identical-content-for-exact-match"
@@ -380,7 +385,7 @@ async def test_exact_duplicates() -> None:
 async def test_potential_duplicates() -> None:
     print("\n=== Duplicate Detector: Potential Duplicates ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "source"
         src_dir.mkdir()
         _touch(src_dir / "photo.jpg", content=b"new-content-aaa")
@@ -434,7 +439,7 @@ async def test_potential_duplicates() -> None:
 async def test_hash_collision_different_size() -> None:
     print("\n=== Duplicate Detector: Hash Collision (Different Size) ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "source"
         src_dir.mkdir()
         content = b"file-A-content"
@@ -491,7 +496,7 @@ async def test_hash_collision_different_size() -> None:
 async def test_check_batch_ws_event() -> None:
     print("\n=== check_batch: WebSocket Event ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "source"
         src_dir.mkdir()
         content = b"ws-test-content"
@@ -560,7 +565,7 @@ async def test_check_batch_ws_event() -> None:
 async def test_check_batch_no_duplicates() -> None:
     print("\n=== check_batch: No Duplicates = No Event ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         src_dir = Path(tmp) / "source"
         src_dir.mkdir()
         _touch(src_dir / "solo.jpg", content=b"one-of-a-kind")
@@ -598,7 +603,7 @@ async def test_check_batch_no_duplicates() -> None:
 def test_organizer_flat() -> None:
     print("\n=== Organizer: Flat Layout ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         dest = Path(tmp) / "archive"
         from datetime import datetime
 
@@ -618,7 +623,7 @@ def test_organizer_flat() -> None:
 def test_conflict_exhaustion() -> None:
     print("\n=== Organizer: Conflict Exhaustion ===")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         folder = Path(tmp) / "test"
         folder.mkdir()
         (folder / "file.txt").write_bytes(b"0")
@@ -648,7 +653,7 @@ def test_dest_year_dedup() -> None:
     dt = datetime(2026, 9, 14, tzinfo=UTC)
     month = format_month_folder(dt)
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         # dest ends with the SAME year -> no doubling
         dest = Path(tmp) / "transferred" / "2026"
         folder = build_folder(dest, dt, "year/month")

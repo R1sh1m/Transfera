@@ -526,15 +526,6 @@ def _restore_mtime(
         if capture_dt is None:
             return
 
-        now = datetime.now(UTC)
-        if (now - capture_dt).total_seconds() < 60:
-            logger.debug(
-                "Skipping mtime restore for %s: capture_dt looks like transfer time (%s)",
-                dst.name,
-                capture_dt,
-            )
-            return
-
         ts = capture_dt.timestamp()
         os.utime(dst, (ts, ts))
 

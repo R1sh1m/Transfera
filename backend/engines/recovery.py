@@ -157,31 +157,37 @@ async def recover_interrupted_batches(
                     sorted(prescan_ids),
                 )
 
-        def _mark_resumable(session_id: int) -> None:
-            if session_id not in prescan_ids:
-                resumable.add(session_id)
+    def _mark_resumable(session_id: int) -> None:
+        if session_id not in prescan_ids:
+            resumable.add(session_id)
 
-        for batch in stuck_batches:
-            if batch.status == BatchStatus.LOADING.value:
-                await _recover_loading_batch(batch, cache_dir=cache_dir)
-                stats["loading_recovered"] = int(stats["loading_recovered"]) + 1  # type: ignore[arg-type]
-                _mark_resumable(batch.session_id)
-            elif batch.status == BatchStatus.ARCHIVED.value:
-                await _recover_archived_batch(batch, cache_dir=cache_dir)
-                stats["archived_recovered"] = int(stats["archived_recovered"]) + 1  # type: ignore[arg-type]
-                _mark_resumable(batch.session_id)
-            else:  # PROCESSING / PARTIAL orphaned at boot -> re-queue
-                db_batch = await session.get(TransferBatch, batch.id)
+    orphan_reset_ids: list[tuple[int, str, int]] = []
+    for batch in stuck_batches:
+        if batch.status == BatchStatus.LOADING.value:
+            await _recover_loading_batch(batch, cache_dir=cache_dir)
+            stats["loading_recovered"] = int(stats["loading_recovered"]) + 1  # type: ignore[arg-type]
+            _mark_resumable(batch.session_id)
+        elif batch.status == BatchStatus.ARCHIVED.value:
+            await _recover_archived_batch(batch, cache_dir=cache_dir)
+            stats["archived_recovered"] = int(stats["archived_recovered"]) + 1  # type: ignore[arg-type]
+            _mark_resumable(batch.session_id)
+        else:  # PROCESSING / PARTIAL orphaned at boot -> re-queue
+            orphan_reset_ids.append((batch.id, batch.status, batch.session_id))
+
+    if orphan_reset_ids:
+        async with session_scope() as session:
+            for batch_id, batch_status, batch_session_id in orphan_reset_ids:
+                db_batch = await session.get(TransferBatch, batch_id)
                 if db_batch is not None:
                     logger.info(
                         "Resetting orphaned %s batch %d to PENDING",
-                        batch.status,
-                        batch.id,
+                        batch_status,
+                        batch_id,
                     )
                     db_batch.status = BatchStatus.PENDING.value
                     db_batch.error_message = None
                     db_batch.touch()
-                _mark_resumable(batch.session_id)
+                _mark_resumable(batch_session_id)
 
     # Orphaned .partial sweeps (rglob over cache_dir + every known dest_root —
     # the old ~7s cold-start blocker on large caches) run only when at least
@@ -340,6 +346,7 @@ async def _recover_archived_batch(
                 except OSError:
                     pass
 
+            hash_mismatch = False
             if existing is not None and existing.is_file() and item.source_hash:
                 # locate_archive_file with verify_hash=True already confirmed
                 # size (+hash when available). Re-verify cheaply for safety.
@@ -351,12 +358,13 @@ async def _recover_archived_batch(
                         item.error_message = None
                         item.touch()
                         continue
+                    hash_mismatch = True
                 except OSError as exc:
                     logger.warning("Recovery hash read failed for %s: %s", existing, exc)
 
             # No verified destination — reset for retry WITHOUT deleting
-            # anything: only the located file (if hash-mismatched) is junk.
-            if existing is not None and existing.is_file():
+            # anything unless we explicitly confirmed a hash mismatch.
+            if hash_mismatch and existing is not None and existing.is_file():
                 # Hash mismatch means a stale/corrupt file occupies the slot;
                 # remove it so re-import can reclaim the name. Verified files
                 # never reach here.
@@ -381,7 +389,7 @@ async def _recover_archived_batch(
             db_batch.error_message = None
             completed = sum(1 for i in items if i.hop2_status == HopStatus.COMPLETED.value)
             db_batch.completed_items = completed
-            db_batch.failed_items = len(items) - completed
+            db_batch.failed_items = 0
             db_batch.touch()
 
     # Clean up Hop 1 cache files AFTER closing the outer session.

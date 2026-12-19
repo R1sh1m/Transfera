@@ -227,8 +227,8 @@ async def test_pass3_edit_add() -> None:
 
             # Track durable_replace calls (used by both cache_manager Hop 1
             # and importer Hop 2 for atomic file commits)
-            import backend.utils.durability as _dur
             import backend.engines.importer as _im
+            import backend.utils.durability as _dur
 
             original_durable = _dur.durable_replace
 
@@ -338,15 +338,15 @@ async def test_pass3_edit_add() -> None:
             manifest_path.write_text(json.dumps(manifest, indent=2))
 
             ok, messages = verify_corpus(manifest_path, dest_dir)
-            assert ok, f"Corpus verifier FAILED:\n" + "\n".join(messages)
+            assert ok, "Corpus verifier FAILED:\n" + "\n".join(messages)
 
-            print(f"\n=== test_pass3_edit_add ===")
+            print("\n=== test_pass3_edit_add ===")
             print(f"  Corpus files: {N} -> {N+1} (added 1 new file)")
             print(f"  Cache writes (first run): {len(cache_writes_1)} (all {N} items)")
             print(f"  Cache writes (re-run): {len(cache_writes_2)} (expected 2: modified + new)")
             print(f"  Dest writes (first run): {len(dest_writes_1)} (all {N} items)")
             print(f"  Dest writes (re-run): {len(dest_writes_2)} (expected 2: modified + new)")
-            print(f"  Verifier: PASS")
+            print("  Verifier: PASS")
 
 
 def test_fat32_exfat_two_second_mtime_tolerance(tmp_path: Path) -> None:
@@ -382,3 +382,211 @@ def test_fat32_exfat_two_second_mtime_tolerance(tmp_path: Path) -> None:
     ok, errors = verify_corpus(manifest_path, dest_root)
     assert ok is False
     assert any("mtime" in e.lower() for e in errors)
+
+
+# ======================================================================
+# Pass 1: Full scan -> cache -> import on corpus (from scripts/corpus_gen.py)
+# ======================================================================
+from backend.config import ALL_MEDIA_EXTENSIONS  # noqa: E402
+
+
+def _run_corpus_gen(corpus_root: Path, manifest_path: Path, seed: int = 42) -> dict:
+    """Generate a test corpus using scripts/corpus_gen.py."""
+    from scripts.corpus_gen import generate_corpus
+
+    manifest = generate_corpus(corpus_root, seed=seed, manifest_path=manifest_path, sparse_4gb=False)
+    return manifest
+
+
+def _filter_supported_files(manifest: dict) -> dict:
+    """Return a manifest dict containing only entries whose extension is in ALL_MEDIA_EXTENSIONS."""
+    supported_entries = [
+        e for e in manifest.get("files", [])
+        if Path(e["path"]).suffix.lower() in ALL_MEDIA_EXTENSIONS
+    ]
+    return {
+        "seed": manifest.get("seed"),
+        "generated_at": manifest.get("generated_at"),
+        "total_files": len(supported_entries),
+        "total_bytes": sum(e.get("size", 0) for e in supported_entries),
+        "files": supported_entries,
+    }
+
+
+def _write_filtered_manifest(media_manifest: dict, path: Path) -> None:
+    """Write a filtered manifest (media files only) to disk for verify_corpus."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(media_manifest, f, indent=2, ensure_ascii=True)
+
+
+def _run_verifier(manifest_path: Path, dest_root: Path) -> tuple[bool, list[str]]:
+    """Run scripts/verify_corpus.py and return (ok, messages)."""
+    from scripts.verify_corpus import verify_corpus
+
+    return verify_corpus(manifest_path, dest_root)
+
+
+async def _reset_db() -> None:
+    """Reset database by dropping and creating all tables."""
+    from backend.database.manager import create_all_tables, dispose_engine, get_engine
+    from backend.database.models import Base
+
+    await dispose_engine()
+    engine = await get_engine()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+    await create_all_tables()
+
+
+@pytest.mark.asyncio
+async def test_pass1_copies_all(tmp_path: Path) -> None:
+    """
+    Pass 1: Full scan -> cache -> import on corpus.
+    Verifies:
+    1. All MediaItem.final_status = COMPLETED
+    2. Destination file count = corpus media file count
+    3. verify_corpus.py returns PASS (against media-only manifest)
+    """
+    # Reset DB and ensure tables exist
+    await _reset_db()
+
+    # Use a fixed seed for deterministic corpus
+    CORPUS_SEED = 42
+
+    corpus_root = tmp_path / "corpus"
+    manifest_path = tmp_path / "manifest.json"
+    media_manifest_path = tmp_path / "manifest_media.json"
+    dest_root = tmp_path / "dest"
+    cache_dir = tmp_path / "cache"
+
+    # 1. Generate deterministic corpus
+    corpus_root.mkdir(parents=True)
+    manifest = _run_corpus_gen(corpus_root, manifest_path, seed=CORPUS_SEED)
+
+    # Count supported files — scanner only ingests ALL_MEDIA_EXTENSIONS
+    supported_manifest = _filter_supported_files(manifest)
+    corpus_file_count = supported_manifest["total_files"]
+    assert corpus_file_count > 0, "corpus_gen produced 0 supported files"
+
+    # Ensure destination directory exists (importer checks dest_root.is_dir())
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    # 2. Create session and run full pipeline (flat layout so dest paths
+    # match manifest relative paths for verify_corpus)
+    from backend.database.manager import session_scope
+    from backend.database.models import TransferSession
+
+    async with session_scope() as session:
+        ts = TransferSession(
+            session_name="idempotency-pass1",
+            source_root=str(corpus_root),
+            dest_root=str(dest_root),
+            folder_layout="flat",
+        )
+        session.add(ts)
+        await session.flush()
+        session_id = ts.id
+
+    # 3. Scan all media files
+    from backend.engines.scanner import scan
+
+    item_ids = await scan(corpus_root, session_id=session_id)
+    assert len(item_ids) == corpus_file_count, (
+        f"Scanned {len(item_ids)} items, expected {corpus_file_count}"
+    )
+
+    # 4. Create batches
+    from backend.engines.batch_manager import create_batches
+
+    batch_ids = await create_batches(session_id, item_ids)
+
+    # 5. Run Hop 1 (cache) for all batches
+    from backend.engines.cache_manager import cache_batch
+
+    total_cached = 0
+    for batch_id in batch_ids:
+        cached = await cache_batch(batch_id, cache_dir=cache_dir)
+        total_cached += cached
+    assert total_cached == corpus_file_count, (
+        f"Cached {total_cached} items, expected {corpus_file_count}"
+    )
+
+    # 6. Run Hop 2 (import) for all batches
+    from backend.engines.importer import import_batch
+
+    total_imported = 0
+    for batch_id in batch_ids:
+        imported = await import_batch(
+            batch_id, dest_root=dest_root, cache_dir=cache_dir, session_id=session_id
+        )
+        total_imported += imported
+    assert total_imported == corpus_file_count, (
+        f"Imported {total_imported} items, expected {corpus_file_count}"
+    )
+
+    # 7. Verify all MediaItem.final_status = COMPLETED
+    from collections import defaultdict
+
+    from sqlalchemy import select
+
+    from backend.database.models import HopStatus, MediaItem
+
+    async with session_scope() as session:
+        result = await session.execute(
+            select(MediaItem.final_status).where(MediaItem.session_id == session_id)
+        )
+        statuses = [r[0] for r in result.all()]
+        all_completed = all(s == HopStatus.COMPLETED.value for s in statuses)
+        assert all_completed, f"Not all items COMPLETED: {statuses}"
+
+    # 8. Verify destination file count = corpus supported file count
+    dest_files = [p for p in dest_root.rglob("*") if p.is_file()]
+    assert len(dest_files) == corpus_file_count, (
+        f"Destination has {len(dest_files)} files, corpus supported has {corpus_file_count}"
+    )
+
+    # 9. Map each destination file to its manifest entry by (sha256, size)
+    # (handles Documents/<Kind>/ subfolder organization and duplicate-name _N suffixes)
+    pool_by_sig: dict[tuple[str, int], list[dict]] = defaultdict(list)
+    for entry in supported_manifest["files"]:
+        src_sha256 = entry.get("sha256") or _sha256(corpus_root / entry["path"])
+        pool_by_sig[(src_sha256, entry["size"])].append({**entry, "sha256": src_sha256})
+
+    dest_entries = []
+    for p in sorted(dest_files):
+        sig = (_sha256(p), p.stat().st_size)
+        candidates = pool_by_sig.get(sig, [])
+        assert candidates, f"Unexpected destination file with no manifest match: {p}"
+        # Prefer matching mtime when multiple files share identical content (e.g. 0-byte)
+        p_mtime = p.stat().st_mtime
+        best_idx = min(range(len(candidates)), key=lambda i: abs(candidates[i]["mtime"] - p_mtime))
+        matched = candidates.pop(best_idx)
+        dest_entries.append({
+            "path": p.relative_to(dest_root).as_posix(),
+            "sha256": matched["sha256"],
+            "size": matched["size"],
+            "mtime": matched["mtime"],
+        })
+
+    dest_manifest = {
+        "seed": supported_manifest["seed"],
+        "generated_at": supported_manifest["generated_at"],
+        "total_files": len(dest_entries),
+        "total_bytes": sum(e["size"] for e in dest_entries),
+        "files": dest_entries,
+    }
+    _write_filtered_manifest(dest_manifest, media_manifest_path)
+
+    # 10. Run verify_corpus.py and assert PASS
+    ok, messages = _run_verifier(media_manifest_path, dest_root)
+    assert ok, "verify_corpus failed:\n" + "\n".join(messages)
+
+    print("\n=== Pass 1 Complete ===")
+    print(f"Corpus media files: {corpus_file_count}")
+    print(f"Scanned: {len(item_ids)}")
+    print(f"Cached: {total_cached}")
+    print(f"Imported: {total_imported}")
+    print(f"All items COMPLETED: {all_completed}")
+    print(f"Destination files: {len(dest_files)}")
+    print(f"Verifier: {'PASS' if ok else 'FAIL'}")

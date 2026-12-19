@@ -8,6 +8,8 @@ import { create } from "zustand";
 import { isTauri, restartApp, showNotification } from "@/lib/desktop";
 import { updaterErrorMessage } from "./updaterErrors";
 import { APP_VERSION } from "@/version";
+import { useTransferStore } from "./transfer";
+import apiClient from "@/lib/api-client";
 
 export { updaterErrorMessage };
 
@@ -237,7 +239,6 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
     if (!isTauri) {
       if (manual) {
         set({ status: "up-to-date" });
-        const { useTransferStore } = await import("@/store/transfer");
         useTransferStore
           .getState()
           .showNotification(
@@ -305,7 +306,6 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
 
         // If background auto-download is enabled and user didn't trigger manual check,
         // start downloading immediately in background (unless active transfer is running).
-        const { useTransferStore } = await import("@/store/transfer");
         const isTransferring =
           useTransferStore.getState().transfer.status === "running";
 
@@ -327,7 +327,6 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
         set({ updateInfo: null, status: "up-to-date", currentVersion });
 
         if (manual) {
-          const { useTransferStore } = await import("@/store/transfer");
           useTransferStore
             .getState()
             .showNotification(
@@ -360,7 +359,9 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   downloadUpdate: async () => {
     // Re-entrancy guard: strictly prevent multiple concurrent download streams
     if (downloadInProgress || get().status === "downloading") {
-      console.debug("[updater] Download already running — skipping duplicate request");
+      console.debug(
+        "[updater] Download already running — skipping duplicate request",
+      );
       return;
     }
     if (!activeUpdateResource || !isTauri) return;
@@ -384,7 +385,8 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       let lastDispatchTime = 0;
 
       await resource.download((event: any) => {
-        if (!event || downloadCancelled || activeUpdateResource !== resource) return;
+        if (!event || downloadCancelled || activeUpdateResource !== resource)
+          return;
 
         if (event.event === "Started") {
           total = event.data?.contentLength || 0;
@@ -399,7 +401,10 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
 
             // Throttle UI updates to at most once per 80ms or on >=1% change
             // and combine downloadedBytes and downloadProgress into a single set()
-            if (pct > lastReportedPct && (now - lastDispatchTime >= 80 || pct - lastReportedPct >= 1)) {
+            if (
+              pct > lastReportedPct &&
+              (now - lastDispatchTime >= 80 || pct - lastReportedPct >= 1)
+            ) {
               lastReportedPct = pct;
               lastDispatchTime = now;
               set({
@@ -454,7 +459,6 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
   },
 
   installAndRestart: async () => {
-    const { useTransferStore } = await import("@/store/transfer");
     const isTransferring =
       useTransferStore.getState().transfer.status === "running";
 
@@ -497,7 +501,6 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
 
       // Signal backend engine to gracefully finish transfers, stop ExifTool, and shut down
       try {
-        const { default: apiClient } = await import("@/lib/api-client");
         await apiClient.post("/api/shutdown").catch(() => {});
       } catch {
         /* ignore */
@@ -534,7 +537,6 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       isBannerHidden: false,
     });
     try {
-      const { useTransferStore } = await import("@/store/transfer");
       useTransferStore
         .getState()
         .showNotification("info", "Update download cancelled.");

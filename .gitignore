@@ -152,3 +152,8 @@ test/
 
 .slim/deepwork/
 
+# --- Local forge / ticket plans (not committed) ---
+.forge/
+tickets-*.json
+tickets.json
+

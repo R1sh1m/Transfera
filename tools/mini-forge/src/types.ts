@@ -1,4 +1,4 @@
-export const DEFAULT_MODEL = "warp/deepseek-v4.1-flash-free#max";
+export const DEFAULT_MODEL = "warp/muse-ember-1.1-free#max";
 export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_CONCURRENCY = 2;
 export const DEFAULT_TIMEOUT_SEC = 600;

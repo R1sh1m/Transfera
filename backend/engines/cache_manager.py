@@ -402,13 +402,17 @@ def get_cache_path(cache_dir: Path, source_path: str, file_name: str) -> Path:
     Ensures that both local files and iOS device sources get a consistent cache location,
     preventing Windows path resolution issues (e.g. resolve() prepending drive letters
     to custom URI schemes like ios://) from causing hash/directory mismatches.
+
+    Uses 16 hex chars of the source-path hash as the shard prefix (instead of 2)
+    so distinct source paths that share a filename (e.g. duplicate.txt in different
+    folders) do not collide in the same cache directory and overwrite each other.
     """
     if is_ios_source(source_path):
-        prefix = hashlib.md5(source_path.encode()).hexdigest()[:2]
+        prefix = hashlib.md5(source_path.encode()).hexdigest()[:16]
     else:
         # Standardise local path by resolving
         resolved_src = Path(source_path).resolve()
-        prefix = hashlib.md5(str(resolved_src).encode()).hexdigest()[:2]
+        prefix = hashlib.md5(str(resolved_src).encode()).hexdigest()[:16]
     return cache_dir / prefix / file_name
 
 
