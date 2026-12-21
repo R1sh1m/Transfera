@@ -234,3 +234,84 @@ async def test_wpd_on_ios_returns_warning(monkeypatch):
     # Non-iOS serial gets no warning.
     resp2 = await routes_mod.set_preferred_tier(DeviceTierPreferenceRequest(serial="ANDROID123", tier="wpd"), None)
     assert resp2.warning is None
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_skips_failing_tier_on_subsequent_calls(monkeypatch):
+    """After tier1 fails once, subsequent calls route straight to healthy tier2 without retrying tier1."""
+    m = _make_manager(monkeypatch)
+    m._wpd = None
+    calls: list[str] = []
+
+    async def _t1_fail(serial, path):
+        calls.append("tier1")
+        raise RuntimeError("Device connection timed out")
+
+    async def _t2_ok(serial, path):
+        calls.append("tier2")
+        return ["ok"]
+
+    monkeypatch.setattr(m._tier1, "browse", _t1_fail)
+    monkeypatch.setattr(m._tier2, "browse", _t2_ok)
+
+    async def _browse(backend, p):
+        return await backend.browse("DEV1", p)
+
+    # First call tries tier1 -> fails -> falls back to tier2
+    res1 = await m._run_operation("DEV1", "browse", _browse, "/DCIM")
+    assert res1 == ["ok"]
+    assert calls == ["tier1", "tier2"]
+
+    # Second call skips tier1 (in cooldown) and goes straight to tier2
+    calls.clear()
+    res2 = await m._run_operation("DEV1", "browse", _browse, "/DCIM")
+    assert res2 == ["ok"]
+    assert calls == ["tier2"]
+
+
+@pytest.mark.asyncio
+async def test_latency_ranking_prefers_faster_healthy_tier(monkeypatch):
+    """When both tiers are healthy, _prioritize_by_health ranks the faster tier first."""
+    m = _make_manager(monkeypatch)
+    m._record_tier_success("DEV1", DeviceAccessTier.TIER_1, 450.0)
+    m._record_tier_success("DEV1", DeviceAccessTier.TIER_2, 25.0)
+
+    ordered = m._prioritize_by_health("DEV1", [m._tier1, m._tier2], override_tier=None)
+    assert [b.tier for b in ordered] == [DeviceAccessTier.TIER_2, DeviceAccessTier.TIER_1]
+
+
+@pytest.mark.asyncio
+async def test_wpd_probe_cache_serializes_and_caches(monkeypatch, tmp_path):
+    """Concurrent WpdBackend.is_available() calls share one list-devices probe and cache it."""
+    import asyncio
+
+    from backend.wpd_backend import WpdBackend
+
+    helper = tmp_path / "wpd_helper.exe"
+    helper.write_bytes(b"MZ")
+    wpd = WpdBackend(wpd_helper_path=helper)
+
+    runs = 0
+
+    async def _fake_run(args, timeout=15):
+        nonlocal runs
+        runs += 1
+        await asyncio.sleep(0.02)
+        return ("[]", "")
+
+    monkeypatch.setattr(wpd, "_run", _fake_run)
+
+    results = await asyncio.gather(*(wpd.is_available() for _ in range(5)))
+    assert all(r.available for r in results)
+    assert runs == 1
+
+    # Subsequent call hits cache
+    res_cached = await wpd.is_available()
+    assert res_cached.available is True
+    assert runs == 1
+
+    # Invalidation forces a fresh probe
+    wpd.invalidate_probe_cache()
+    res_fresh = await wpd.is_available()
+    assert res_fresh.available is True
+    assert runs == 2

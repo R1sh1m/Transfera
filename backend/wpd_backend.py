@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,8 +40,9 @@ _UDID_RE = re.compile(r"[0-9a-fA-F]{40}")
 _DEFAULT_CHUNK_SIZE = 100 * 1024
 
 # Subprocess timeouts (seconds)
-_LIST_TIMEOUT = 10
+_LIST_TIMEOUT = 15
 _BROWSE_TIMEOUT = 15
+_PROBE_CACHE_TTL_S = 15.0
 # Transparent-container child-listing cache: root "." polls otherwise fan
 # out N+1 list-folder subprocesses (one per container). Cache each
 # container's children briefly so repeated polls reuse them.
@@ -243,6 +245,18 @@ class WpdBackend:
             from backend.config import WPD_HELPER
 
             self._wpd_helper = WPD_HELPER
+        self._probe_lock: asyncio.Lock | None = None
+        self._probe_cached_at: float = 0.0
+        self._probe_cached_ok: bool = False
+
+    def _get_probe_lock(self) -> asyncio.Lock:
+        if self._probe_lock is None:
+            self._probe_lock = asyncio.Lock()
+        return self._probe_lock
+
+    def invalidate_probe_cache(self) -> None:
+        self._probe_cached_at = 0.0
+        self._probe_cached_ok = False
 
     @property
     def tier(self):  # type: ignore[override]
@@ -263,18 +277,30 @@ class WpdBackend:
                 available=False,
                 error=f"wpd_helper.exe not found at {self._wpd_helper}",
             )
-        # Quick smoke test -- list-devices should run without crashing.
-        try:
-            stdout, _ = await self._run(["list-devices"], timeout=_LIST_TIMEOUT)
-            # If we get here and stdout contains valid JSON, we're good.
-            json.loads(stdout)
+
+        now = time.monotonic()
+        if self._probe_cached_ok and (now - self._probe_cached_at) < _PROBE_CACHE_TTL_S:
             return TierProbeResult(tier=DeviceAccessTier.WPD, available=True)
-        except Exception as exc:
-            return TierProbeResult(
-                tier=DeviceAccessTier.WPD,
-                available=False,
-                error=f"wpd_helper smoke test failed: {exc}",
-            )
+
+        # Serialize concurrent list-devices smoke tests so parallel browse/scan
+        # tasks do not stampede Windows's single-threaded WPD COM stack.
+        async with self._get_probe_lock():
+            now = time.monotonic()
+            if self._probe_cached_ok and (now - self._probe_cached_at) < _PROBE_CACHE_TTL_S:
+                return TierProbeResult(tier=DeviceAccessTier.WPD, available=True)
+            try:
+                stdout, _ = await self._run(["list-devices"], timeout=_LIST_TIMEOUT)
+                json.loads(stdout)
+                self._probe_cached_ok = True
+                self._probe_cached_at = time.monotonic()
+                return TierProbeResult(tier=DeviceAccessTier.WPD, available=True)
+            except Exception as exc:
+                self.invalidate_probe_cache()
+                return TierProbeResult(
+                    tier=DeviceAccessTier.WPD,
+                    available=False,
+                    error=f"wpd_helper smoke test failed: {exc}",
+                )
 
     async def list_devices(self) -> list[IOSDevice]:  # type: ignore[override]
         stdout, _ = await self._run(["list-devices"], timeout=_LIST_TIMEOUT)
@@ -490,7 +516,7 @@ class WpdBackend:
             return None
         if not stdout:
             return None
-        return bytes(stdout[:max_bytes]) if len(stdout) > max_bytes else bytes(stdout)
+        return stdout[:max_bytes] if len(stdout) > max_bytes else stdout
 
     def create_file_reader(self, serial: str, path: str, size: int = 0):  # type: ignore[override]
         """

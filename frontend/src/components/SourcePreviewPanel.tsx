@@ -1362,9 +1362,11 @@ function SourcePreviewPanelInner({
     const url = getPreviewUrl(page, effPageSize, sortBy);
 
     // Client-side ceiling so the skeleton can never spin forever: abort a
-    // hung preview after 15 s and show the error panel (with Retry) instead.
+    // hung preview after 15 s (local) or 35 s (device, allowing cold USB
+    // walk + automatic driver fallback) and show the error panel (with Retry).
     // Cleared on response, error, or effect cleanup (device/page change also
     // aborts the in-flight request via the cleanup below).
+    const timeoutMs = deviceSource ? 35000 : 15000;
     const timeout = setTimeout(() => {
       if (cancelled) return;
       cancelled = true;
@@ -1375,10 +1377,10 @@ function SourcePreviewPanelInner({
       }
       setFailStreak((n) => n + 1);
       setPreviewError(
-        "Preview timed out after 15 seconds. Your device may be busy — try again.",
+        `Preview timed out after ${Math.round(timeoutMs / 1000)} seconds. Your device may be busy — try again.`,
       );
       setLoading(false);
-    }, 15000);
+    }, timeoutMs);
 
     fetch(url, {
       signal: controller.signal,

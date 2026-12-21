@@ -50,10 +50,6 @@ import { isDesktop, openPath, setTrayProgress } from "@/lib/desktop";
 import { getLocalToken, API_BASE_URL } from "@/lib/api-client";
 import { VerifiedCheckBadge } from "@/components/VerifiedCheckBadge";
 import type { SessionProgress, RecentItemProgress } from "@/types/api";
-import {
-  keepAwakeNotifiedSerials,
-  canonicalSerialFromSourceRoot,
-} from "@/lib/keep-awake";
 
 // Keep track of session IDs that have already been started to prevent double-triggering
 // on component mount/remount in React Strict Mode.
@@ -1557,27 +1553,6 @@ export default function TransferPage() {
   // Canonical device serial from the ios://<serial>/… source root (shared
   // helper mirrors backend canonical_device_serial). Used for the
   // once-per-app-launch popup throttle.
-  const iosSerial = useMemo(
-    () => canonicalSerialFromSourceRoot(transfer.sourceRoot),
-    [transfer.sourceRoot],
-  );
-
-  const keepAwakeNotifiedRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!showKeepAwake || !iosSerial) return;
-    if (keepAwakeNotifiedRef.current === iosSerial) return;
-    keepAwakeNotifiedRef.current = iosSerial;
-    if (keepAwakeNotifiedSerials.has(iosSerial)) return;
-    keepAwakeNotifiedSerials.add(iosSerial);
-    // The inline keep-awake checklist strip above stays always visible.
-    useTransferStore
-      .getState()
-      .showNotification(
-        "warning",
-        "Keep your iPhone unlocked — preview and transfer pause if it locks. Your phone's auto-lock can't be turned off from this PC, so tap the screen now and then to keep it awake.",
-      );
-  }, [showKeepAwake, iosSerial]);
-
   return (
     <div className="h-full flex flex-col space-y-4">
       {/* Header */}

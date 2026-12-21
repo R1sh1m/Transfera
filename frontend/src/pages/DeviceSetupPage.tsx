@@ -37,7 +37,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { getDeviceMeta } from "@/lib/device-utils";
-import { canonicalSerial, keepAwakeNotifiedSerials } from "@/lib/keep-awake";
+import { canonicalSerial } from "@/lib/keep-awake";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   useConfig,
@@ -2873,31 +2873,6 @@ export default function DeviceSetupPage() {
       meta.category === "ipod"
     );
   }, [sourceRef, pageConnectedDevice]);
-
-  // Keep-awake reminder as a notification when an iOS device is connected
-  const keepAwakeNotifiedRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (
-      isDeviceConnected &&
-      isIOSDevice &&
-      sourceRef?.type === "device" &&
-      sourceRef.device_id
-    ) {
-      const canonicalId =
-        canonicalSerial(sourceRef.device_id) ?? sourceRef.device_id;
-      const seenKey = canonicalId.toLowerCase();
-      if (keepAwakeNotifiedRef.current === canonicalId) return;
-      keepAwakeNotifiedRef.current = canonicalId;
-      if (keepAwakeNotifiedSerials.has(seenKey)) return;
-      keepAwakeNotifiedSerials.add(seenKey);
-      showNotification(
-        "warning",
-        "Keep your iPhone unlocked — preview and transfer pause if it locks. Your phone's auto-lock can't be turned off from this PC, so tap the screen now and then to keep it awake.",
-      );
-    } else if (!isDeviceConnected || sourceRef?.type !== "device") {
-      keepAwakeNotifiedRef.current = null;
-    }
-  }, [isDeviceConnected, isIOSDevice, sourceRef, showNotification]);
 
   // Handle device lock state from preview panel
   const handleDeviceLocked = useCallback(() => {

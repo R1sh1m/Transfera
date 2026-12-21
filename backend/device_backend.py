@@ -35,6 +35,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
@@ -521,7 +522,7 @@ class Tier2Backend(DeviceBackend):
         try:
             import aiohttp
 
-            capped = max(0, int(max_bytes))
+            capped = max(0, max_bytes)
             async with (
                 aiohttp.ClientSession() as session,
                 session.get(
@@ -774,6 +775,16 @@ class WpdDeviceAccessDenied(RuntimeError):
 # ---------------------------------------------------------------------------
 # DeviceBackendManager -- the single entry point (3-step waterfall)
 # ---------------------------------------------------------------------------
+@dataclass
+class _TierHealth:
+    """Per-(device, tier) circuit breaker and latency tracker."""
+
+    failures: int = 0
+    cooldown_until: float = 0.0
+    ewma_latency_ms: float | None = None
+    successes: int = 0
+
+
 class DeviceBackendManager:
     """
     Unified entry point for all device operations.
@@ -832,6 +843,9 @@ class DeviceBackendManager:
         # Consecutive empty list_devices() polls (hysteresis counter for
         # the tier-map purge below).
         self._empty_list_polls: int = 0
+
+        # Per-(canonical_serial, tier) health & EWMA latency for auto-switching.
+        self._tier_health: dict[tuple[str, DeviceAccessTier], _TierHealth] = {}
 
         # Auto-activation state -- set after initialize() probes each tier
         self._apple_driver_installable: bool = False
@@ -1685,6 +1699,95 @@ class DeviceBackendManager:
     # ------------------------------------------------------------------
     # Operation waterfall (browse / file_info / read)
     # ------------------------------------------------------------------
+    def _get_tier_health(self) -> dict[tuple[str, DeviceAccessTier], _TierHealth]:
+        health = getattr(self, "_tier_health", None)
+        if health is None:
+            health = {}
+            self._tier_health = health
+        return health
+
+    def _health_key(self, serial: str, tier: DeviceAccessTier) -> tuple[str, DeviceAccessTier]:
+        try:
+            ckey = canonical_device_serial(serial)
+        except Exception:
+            ckey = serial
+        return (ckey, tier)
+
+    def _record_tier_success(self, serial: str, tier: DeviceAccessTier, elapsed_ms: float) -> None:
+        key = self._health_key(serial, tier)
+        h = self._get_tier_health().setdefault(key, _TierHealth())
+        h.failures = 0
+        h.cooldown_until = 0.0
+        h.successes += 1
+        h.ewma_latency_ms = elapsed_ms if h.ewma_latency_ms is None else (0.3 * elapsed_ms + 0.7 * h.ewma_latency_ms)
+
+    def _record_tier_failure(self, serial: str, tier: DeviceAccessTier, reason: str = "") -> None:
+        key = self._health_key(serial, tier)
+        h = self._get_tier_health().setdefault(key, _TierHealth())
+        h.failures += 1
+        backoff_s = min(300.0, 30.0 * (2 ** min(h.failures - 1, 3)))
+        h.cooldown_until = time.monotonic() + backoff_s
+        if tier == DeviceAccessTier.WPD:
+            wpd = getattr(self, "_wpd", None)
+            if wpd is not None:
+                try:
+                    wpd.invalidate_probe_cache()
+                except Exception:
+                    pass
+        logger.debug(
+            "DeviceBackend: %s for %s entering %.0fs cooldown (failures=%d): %s",
+            tier.value,
+            serial,
+            backoff_s,
+            h.failures,
+            reason,
+        )
+
+    def _prioritize_by_health(
+        self,
+        serial: str,
+        chain: list[DeviceBackend],
+        *,
+        override_tier: str | None = None,
+    ) -> list[DeviceBackend]:
+        """Put healthy, fastest backends before in-cooldown backends."""
+        if override_tier in ("tier1", "wpd", "tier2"):
+            return chain
+
+        now = time.monotonic()
+        user_tier_str: str | None = None
+        try:
+            user_tier_str = self.get_user_tier(serial)
+        except Exception:
+            user_tier_str = None
+
+        health_map = self._get_tier_health()
+        healthy: list[DeviceBackend] = []
+        cooling: list[tuple[float, DeviceBackend]] = []
+        for b in chain:
+            h = health_map.get(self._health_key(serial, b.tier))
+            if h is not None and h.cooldown_until > now:
+                cooling.append((h.cooldown_until, b))
+            else:
+                healthy.append(b)
+
+        default_bias = {
+            DeviceAccessTier.TIER_1: 0.0,
+            DeviceAccessTier.WPD: 10.0,
+            DeviceAccessTier.TIER_2: 20.0,
+        }
+
+        def _score(b: DeviceBackend) -> tuple[int, float]:
+            if user_tier_str and b.tier.value == user_tier_str:
+                return (0, 0.0)
+            h = health_map.get(self._health_key(serial, b.tier))
+            lat = h.ewma_latency_ms if (h is not None and h.ewma_latency_ms is not None) else default_bias.get(b.tier, 50.0)
+            return (1, lat)
+
+        healthy.sort(key=_score)
+        cooling.sort(key=lambda pair: pair[0])
+        return healthy + [b for _, b in cooling]
+
     async def _run_operation(
         self,
         serial: str,
@@ -1709,7 +1812,8 @@ class DeviceBackendManager:
         """
         is_ios = self._is_ios_device(serial)
         preferred = self._resolve_backend(serial, override_tier=override_tier)
-        chain = [preferred] + self._fallback_chain(preferred, is_ios, serial=serial, override_tier=override_tier)
+        raw_chain = [preferred] + self._fallback_chain(preferred, is_ios, serial=serial, override_tier=override_tier)
+        chain = self._prioritize_by_health(serial, raw_chain, override_tier=override_tier)
         attempted: list[tuple[DeviceAccessTier, str]] = []
         last_exc: Exception | None = None
         seen: set[DeviceAccessTier] = set()
@@ -1727,15 +1831,22 @@ class DeviceBackendManager:
             try:
                 probe = await backend.is_available()
             except Exception as exc:
-                attempted.append((backend.tier, f"{type(exc).__name__}: {exc}"))
+                msg = f"{type(exc).__name__}: {exc}"
+                self._record_tier_failure(serial, backend.tier, msg)
+                attempted.append((backend.tier, msg))
                 last_exc = exc
                 continue
             if not probe.available:
-                attempted.append((backend.tier, probe.error or "not available"))
+                msg = probe.error or "not available"
+                self._record_tier_failure(serial, backend.tier, msg)
+                attempted.append((backend.tier, msg))
                 continue
 
+            t0 = time.perf_counter()
             try:
                 result = await fn(backend, *args)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self._record_tier_success(serial, backend.tier, elapsed_ms)
                 try:
                     ckey = canonical_device_serial(serial)
                 except Exception:
@@ -1824,6 +1935,7 @@ class DeviceBackendManager:
                         ) from exc
                     if isinstance(exc, (MuxException, ConnectionFailedToUsbmuxdError)):
                         error_msg = f"{type(exc).__name__}: {exc}"
+                        self._record_tier_failure(serial, backend.tier, error_msg)
                         logger.warning(
                             "DeviceBackend: %s %s usbmux connection failed for %s: %s",
                             backend.tier.value,
@@ -1836,6 +1948,7 @@ class DeviceBackendManager:
                         continue
                 # -- end pymobiledevice3 mapping --
                 error_msg = f"{type(exc).__name__}: {exc}"
+                self._record_tier_failure(serial, backend.tier, error_msg)
                 try:
                     ckey = canonical_device_serial(serial)
                 except Exception:
@@ -2013,7 +2126,7 @@ class DeviceBackendManager:
             try:
                 probe = await backend.is_available()
                 out[backend.tier.value] = {
-                    "available": bool(probe.available),
+                    "available": probe.available,
                     "error": probe.error,
                 }
             except Exception as exc:
