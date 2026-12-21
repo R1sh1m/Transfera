@@ -28,6 +28,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { useTransferStore, TOAST_AUTO_DISMISS_MS } from "@/store/transfer";
+import { StatusStatsDock } from "@/components/StatusStatsDock";
 import { cn } from "@/lib/utils";
 import {
   isTauri,
@@ -108,21 +109,31 @@ function Sidebar() {
   return (
     <div className="w-12 flex flex-col items-center py-3 gap-1 border-r border-border bg-card/50">
       {/* Nav items */}
-      {navItems.map((item) => (
-        <button
-          key={item.id}
-          onClick={() => setCurrentPage(item.id)}
-          className={cn(
-            "no-drag w-9 h-9 rounded-lg flex items-center justify-center transition-colors relative",
-            currentPage === item.id
-              ? "bg-primary text-primary-foreground"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-          title={item.label}
-        >
-          {item.icon}
-        </button>
-      ))}
+      {navItems.map((item) => {
+        const isActive = currentPage === item.id;
+        return (
+          <button
+            key={item.id}
+            onClick={() => setCurrentPage(item.id)}
+            className={cn(
+              "no-drag w-9 h-9 rounded-lg flex items-center justify-center transition-colors relative active:scale-[0.95]",
+              isActive
+                ? "text-primary-foreground"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+            title={item.label}
+          >
+            {isActive && (
+              <motion.span
+                layoutId="sidebar-active-pill"
+                transition={{ type: "spring", stiffness: 500, damping: 35 }}
+                className="absolute inset-0 rounded-lg bg-primary"
+              />
+            )}
+            <span className="relative z-10">{item.icon}</span>
+          </button>
+        );
+      })}
 
       {/* Spacer */}
       <div className="flex-1" />
@@ -156,7 +167,7 @@ function NotificationToast() {
   const notifications = useTransferStore((s) => s.ui.notifications);
 
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 items-end pointer-events-none">
+    <div className="fixed bottom-16 right-4 z-50 flex flex-col gap-2 items-end pointer-events-none">
       <AnimatePresence mode="popLayout">
         {notifications.map((n) => (
           <NotificationCard key={n.id} notification={n} />
@@ -854,6 +865,7 @@ export default function App() {
       </PageErrorBoundary>
       <CloseGuardModal />
       <NotificationToast />
+      <StatusStatsDock />
       <AppUpdateNotification />
       <UpdateSettingsModal />
       <BackendDownScreen />

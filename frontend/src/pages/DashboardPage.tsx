@@ -46,7 +46,6 @@ import {
   useDiskSpace,
   useClearSessions,
   useDeleteSession,
-  useDeviceBackendStatus,
   useInstallDriver,
   useInstallPymobiledevice3,
   useIOSDevices,
@@ -807,7 +806,7 @@ function ClearSessionsButton({ sessionCount }: { sessionCount: number }) {
 // ---------------------------------------------------------------------------
 // Backend Status Card
 // ---------------------------------------------------------------------------
-function BackendStatusCard() {
+export function BackendStatusCard() {
   const {
     data: health,
     isLoading: healthLoading,
@@ -966,7 +965,7 @@ function BackendStatusCard() {
 // ---------------------------------------------------------------------------
 // Aggregate Stats Card
 // ---------------------------------------------------------------------------
-function AggregateStatsCard({ sessions }: { sessions: SessionInfo[] }) {
+export function AggregateStatsCard({ sessions }: { sessions: SessionInfo[] }) {
   const totalSessions = sessions.length;
   const totalFiles = sessions.reduce((sum, s) => sum + s.completed_items, 0);
   const totalVolume = sessions.reduce(
@@ -1288,7 +1287,7 @@ function SessionRow({ session }: { session: SessionInfo }) {
 // ---------------------------------------------------------------------------
 // Setup Cards (auto-activation prompts)
 // ---------------------------------------------------------------------------
-function DriverSetupCard({
+export function DriverSetupCard({
   name,
   version,
   onDismiss,
@@ -1398,7 +1397,7 @@ function DriverSetupCard({
   );
 }
 
-function WslSetupCard({ onDismiss }: { onDismiss: () => void }) {
+export function WslSetupCard({ onDismiss }: { onDismiss: () => void }) {
   const goToSetup = useTransferStore((s) => s.setCurrentPage);
   return (
     <div className="bg-card border border-border rounded-lg p-4 flex items-start gap-3">
@@ -1434,7 +1433,7 @@ function WslSetupCard({ onDismiss }: { onDismiss: () => void }) {
   );
 }
 
-function BridgeAutoStartedNotice() {
+export function BridgeAutoStartedNotice() {
   return (
     <div className="bg-card border border-border rounded-lg p-4 flex items-start gap-3">
       <div className="shrink-0 w-8 h-8 rounded-lg bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
@@ -1453,7 +1452,7 @@ function BridgeAutoStartedNotice() {
   );
 }
 
-function Pymobiledevice3InstallCard({ onDismiss }: { onDismiss: () => void }) {
+export function Pymobiledevice3InstallCard({ onDismiss }: { onDismiss: () => void }) {
   const installPymobiledevice3 = useInstallPymobiledevice3();
   const handleInstall = async () => {
     try {
@@ -1518,7 +1517,7 @@ function Pymobiledevice3InstallCard({ onDismiss }: { onDismiss: () => void }) {
 
 const DISMISSED_CARDS_STORAGE_KEY = "transfera_dismissed_setup_cards";
 
-function getInitialDismissedCards(): string[] {
+export function getInitialDismissedCards(): string[] {
   try {
     const raw = localStorage.getItem(DISMISSED_CARDS_STORAGE_KEY);
     return raw ? JSON.parse(raw) : [];
@@ -1540,37 +1539,7 @@ export default function DashboardPage() {
   const setSetupSourcePath = useTransferStore((s) => s.setSetupSourcePath);
   const setSetupDestPath = useTransferStore((s) => s.setSetupDestPath);
 
-  const { data: backendStatus } = useDeviceBackendStatus();
   const { data: iosDevices } = useIOSDevices();
-  const [dismissedCards, setDismissedCards] = useState<string[]>(
-    getInitialDismissedCards,
-  );
-
-  const dismissCard = (id: string) => {
-    setDismissedCards((prev) => {
-      const next = [...prev, id];
-      try {
-        localStorage.setItem(DISMISSED_CARDS_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
-
-  const showAppleCard =
-    backendStatus?.apple_driver_installable &&
-    !dismissedCards.includes("apple-driver");
-  const showPymobileCard =
-    backendStatus?.pymobiledevice3_installable &&
-    !dismissedCards.includes("pymobiledevice3");
-  const showWslCard =
-    backendStatus?.wsl_setup_suggested && !dismissedCards.includes("wsl-setup");
-  const showBridgeCard =
-    backendStatus?.bridge_auto_started &&
-    !dismissedCards.includes("bridge-started");
-  const showAnySetupCard =
-    showAppleCard || showPymobileCard || showWslCard || showBridgeCard;
 
   const latestSession = sessionList?.sessions?.[0];
   const [clearedSource, setClearedSource] = useState(false);
@@ -1599,30 +1568,13 @@ export default function DashboardPage() {
       {/* Resume Alert */}
       <ResumeAlert />
 
-      {/* Setup Cards (auto-activation prompts) */}
-      {showAnySetupCard && (
-        <div className="space-y-2">
-          {showAppleCard && (
-            <DriverSetupCard
-              name={backendStatus?.apple_driver_package_name ?? null}
-              version={backendStatus?.apple_driver_package_version ?? null}
-              onDismiss={() => dismissCard("apple-driver")}
-            />
-          )}
-          {showPymobileCard && (
-            <Pymobiledevice3InstallCard
-              onDismiss={() => dismissCard("pymobiledevice3")}
-            />
-          )}
-          {showWslCard && (
-            <WslSetupCard onDismiss={() => dismissCard("wsl-setup")} />
-          )}
-          {showBridgeCard && <BridgeAutoStartedNotice />}
-        </div>
-      )}
-
       {/* Directory Metrics — stack on phones, side-by-side from tablets up */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <motion.div
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.2 }}
+        className="grid grid-cols-1 md:grid-cols-2 gap-3"
+      >
         <DirMetricsCard
           label="Source Directory"
           sublabel="Select a source path to analyze"
@@ -1656,15 +1608,18 @@ export default function DashboardPage() {
           sessionName={activeSessionName}
           transferMode={activeTransferMode}
         />
-      </div>
+      </motion.div>
 
-      {/* System Stats — 1-col on phones, 2-col on tablets, 4-col on desktop */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-        <BackendStatusCard />
-        <AggregateStatsCard sessions={sessionList?.sessions ?? []} />
+      {/* System Stats — 1-col on phones, 2-col on tablets+ (Backend Status & Aggregate Stats live in bottom-right dock) */}
+      <motion.div
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.2, delay: 0.05 }}
+        className="grid grid-cols-1 md:grid-cols-2 gap-3"
+      >
         <StorageHealthCard destPath={activeDest} />
         <LastBackupCard sessions={sessionList?.sessions ?? []} />
-      </div>
+      </motion.div>
 
       {/* Quick Start */}
       <motion.button

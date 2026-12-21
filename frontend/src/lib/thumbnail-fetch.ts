@@ -6,7 +6,7 @@
 import { API_BASE_URL } from "./api-client";
 
 const _thumbFailCache = new Map<number, number>();
-const THUMB_RETRY_DELAY = 60_000;
+const THUMB_RETRY_DELAY = 12_000;
 
 /** Live blob URLs by media id. Every URL minted here must be revoked exactly
  *  once — otherwise each re-fetch leaks a blob in renderer memory (tens of KB

@@ -216,7 +216,11 @@ def _extract_embedded_thumbnail(file_path: Path) -> bytes | None:
     Only called for formats that can structurally contain embedded thumbnails
     (JPEG, HEIC, RAW formats) — never for PNG/BMP/GIF/WebP/TIFF.
     """
-    from backend.engines.metadata_extractor import _bootstrap_exiftool, extract_embedded_thumbnail_bytes
+    from backend.engines.metadata_extractor import (
+        _binary_session,
+        _bootstrap_exiftool,
+        extract_embedded_thumbnail_bytes,
+    )
 
     exe = _bootstrap_exiftool()
     if not exe:
@@ -227,6 +231,10 @@ def _extract_embedded_thumbnail(file_path: Path) -> bytes | None:
         via_session = extract_embedded_thumbnail_bytes(file_path)
         if via_session:
             return via_session
+        # If the persistent session is healthy and cleanly reported no embedded
+        # thumbnail, don't pay a redundant ~500 ms one-shot ExifTool spawn.
+        if _binary_session._proc is not None and _binary_session._proc.poll() is None:
+            return None
     except Exception:
         pass
 

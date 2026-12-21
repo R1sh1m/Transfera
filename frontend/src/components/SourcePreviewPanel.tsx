@@ -822,7 +822,7 @@ function EmptyState({
   sourcePath,
   onImportAll,
   isImporting,
-  onTryAnotherDriver,
+  onTryAnotherDriver: _onTryAnotherDriver,
   onRetryDriver,
   isRetryingDriver,
 }: {
@@ -883,18 +883,9 @@ function EmptyState({
           </>
         )}
       </button>
-      {isDevice && (onTryAnotherDriver || onRetryDriver) && (
+      {isDevice && onRetryDriver && (
         <div className="space-y-1.5 pt-1">
           <div className="flex items-center justify-center gap-2">
-            {onTryAnotherDriver && (
-              <button
-                type="button"
-                onClick={onTryAnotherDriver}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-border text-foreground rounded-pill text-xs font-normal hover:bg-muted active:scale-[0.95] transition-all"
-              >
-                Try another driver
-              </button>
-            )}
             {onRetryDriver && (
               <button
                 type="button"
